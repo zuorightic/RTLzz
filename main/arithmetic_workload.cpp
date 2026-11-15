@@ -18,6 +18,7 @@
 #include <sstream>
 #include <cmath>
 #include <chrono>
+#include <set>
 
 using namespace pred;using namespace beir;using namespace beir::arithmetic;
 using O=llvm::json::Object;using A=llvm::json::Array;using V=llvm::json::Value;
@@ -102,7 +103,7 @@ O emitNative(const pipeline::Program& p,const std::filesystem::path& out,double 
 }
 }
 int main(int argc,char** argv){try{
-    require(argc>=8&&argc<=12,"usage: export REPO SOURCE_REQUEST L LIMB_WIDTH BEAM_WIDTH MAX_EXTENSIONS NEW_OUTPUT [MUL_BLOCK_WIDTH [T_PS [native|owned [MODEL_BINDINGS]]]]");
+    require(argc>=8&&argc<=13,"usage: export REPO SOURCE_REQUEST L LIMB_WIDTH BEAM_WIDTH MAX_EXTENSIONS NEW_OUTPUT [MUL_BLOCK_WIDTH [T_PS [native|owned [MODEL_BINDINGS [EXPLICIT_SCHEDULES]]]]]");
     auto repo=std::filesystem::absolute(argv[1]),request=std::filesystem::absolute(argv[2]),out=std::filesystem::absolute(argv[7]);
     require(!std::filesystem::exists(out),"preserve existing output");
     auto doc=parse(read(request));require(doc.getAsObject()&&doc.getAsObject()->getObject("source"),"source metadata required");
@@ -113,7 +114,7 @@ int main(int argc,char** argv){try{
         require(used==raw.size()&&std::isfinite(target)&&target>0&&target<1e9,"finite positive numerical T required");}
     const std::string mode=argc>=11?argv[10]:"native";require(mode=="native"||mode=="owned","unknown workload boundary mode");
     O models;std::string model_hash;
-    if(argc==12){require(mode=="owned","model bindings require owned boundaries");auto contents=read(argv[11]);auto parsed=parse(contents);require(parsed.getAsObject(),"model bindings must be an object");models=O(*parsed.getAsObject());model_hash=rtlzz::arithmeticHash(contents);}
+    if(argc>=12){require(mode=="owned","model bindings require owned boundaries");auto contents=read(argv[11]);auto parsed=parse(contents);require(parsed.getAsObject(),"model bindings must be an object");models=O(*parsed.getAsObject());model_hash=rtlzz::arithmeticHash(contents);}
     BoundedSchedulePolicy policy;policy.beam_width=integer(argv[5],1,4096);policy.max_extensions=integer(argv[6],1,10000000);
     pipelinev2::PipelineConfig config;config.source_name=text(source,"source_label");config.source_text=read(path);config.top_function=text(source,"top");
     config.clang_args={"-std=c++20","-I"+(repo/"vullib").string()};config.use_circt=false;
@@ -142,10 +143,38 @@ int main(int argc,char** argv){try{
         graph=mul_split::expand(std::move(graph),choices);
     }
     auto split=splitUnsignedLimbs(std::move(graph),limb);
+    const auto exported_graph=json(graphJson(split.graph));
+    // Expose the compiler's indivisible legal groups. Online proposal code
+    // changes these groups, then returns complete maps for native validation.
+    A units;
+    for(const auto& unit:pipeline::diagnosticSchedulingUnits(split.graph,options)){
+        A members;for(auto n:unit.members)members.push_back(n);
+        units.push_back(O{{"label",unit.label},{"members",std::move(members)},
+            {"fixed",unit.fixed},{"constant",unit.constant}});
+    }
+    write(out/"scheduling-units.json",json(O{{"version","workload-scheduling-units-v1"},
+        {"graph_export_sha256",rtlzz::arithmeticHash(exported_graph)},{"units",std::move(units)}}));
     auto search_start=std::chrono::steady_clock::now();
-    auto schedules=boundedSchedules(split.graph,options,policy);
+    BoundedSchedules schedules;std::string explicit_hash;
+    if(argc==13){
+        const auto contents=read(argv[12]);auto document=parse(contents);auto object=document.getAsObject();
+        require(object&&text(*object,"version")=="workload-explicit-schedules-v1","explicit schedule schema mismatch");
+        require(text(*object,"graph_export_sha256")==rtlzz::arithmeticHash(exported_graph),"explicit schedule graph mismatch");
+        require(object->getInteger("L")==L&&object->getNumber("T_clk_ps")==target,"explicit schedule target mismatch");
+        auto rows=object->getArray("placements");require(rows&&!rows->empty()&&rows->size()<=64,"finite nonempty explicit schedules required");
+        std::set<std::vector<int>> unique;
+        for(const auto& row:*rows){
+            auto values=row.getAsArray();require(values&&values->size()==split.graph.signals.size(),"explicit placement node coverage differs");
+            std::vector<int> stages;
+            for(const auto& value:*values){auto at=value.getAsInteger();require(at&&*at>=0&&*at<L,"explicit placement stage out of bounds");stages.push_back(int(*at));}
+            require(unique.insert(stages).second,"duplicate explicit placement");
+            require(std::isfinite(pipeline::evaluateSchedule(split.graph,options,stages).final_delay),"explicit placement violates dependency/group/port constraints");
+            schedules.placements.push_back(std::move(stages));
+        }
+        explicit_hash=rtlzz::arithmeticHash(contents);schedules.exhaustive=false;
+    }else schedules=boundedSchedules(split.graph,options,policy);
     double search_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-search_start).count();
-    std::filesystem::create_directories(out);write(out/"graph.json",json(graphJson(split.graph)));A views;
+    std::filesystem::create_directories(out);write(out/"graph.json",exported_graph);A views;
     for(std::size_t i=0;i<schedules.placements.size();++i){
         const auto directory=std::to_string(i);std::filesystem::create_directories(out/directory);
         auto actual=pipeline::materializeSchedule(split.graph,options,schedules.placements[i]);pipeline::validateProgram(actual);
@@ -162,12 +191,18 @@ int main(int argc,char** argv){try{
         write(out/directory/"state.json",stateCostQueryJson(state));
         views.push_back(O{{"directory",directory},{"placement",std::move(stages)},{"artifact",std::move(artifact)}});
     }
+    auto search_report=boundedScheduleReport(schedules,policy);
+    if(argc==13){
+        search_report["version"]="verified-explicit-workload-schedules-v1";
+        search_report["ranking"]="caller proposals; native structural legality checked before materialization";
+        search_report["explicit_schedules_sha256"]=explicit_hash;
+    }
     write(out/"inventory.json",json(O{{"version","workload-software-inventory-v1"},{"source_sha256",text(source,"generated_source_sha256")},
         {"profile_sha256",fixed.platform_profile_sha256},{"L",L},{"II",1},{"split_policy",kLimbSplitPolicy},
         {"input_valid_port",options.input_valid_name},{"output_valid_port",options.output_valid_name},
         {"mul_block_width",mul_block},
         {"boundary_mode",mode},{"model_bindings_sha256",model_hash},
-        {"expansions",std::move(split.expansions)},{"search",boundedScheduleReport(schedules,policy)},{"views",std::move(views)},
+        {"expansions",std::move(split.expansions)},{"search",std::move(search_report)},{"views",std::move(views)},
         {"search_ms",search_ms},
         {"source_role","application_development_not_training_or_independent"},{"diagnostic_T_ps",target},
         {"mul_precision_policy","proven-zero-high-bits; explicit result zero-extension before region registration"},
