@@ -40,11 +40,29 @@ std::string maskHex(const Bits& bits,bool one){llvm::APInt v(std::max<std::size_
 
 struct Graph {
     const Program& p;
+    const bool reduction_loads;
     std::vector<std::set<int>> demand;
     std::map<NodeId,Bits> cache;
     std::set<NodeId> resolving;
     std::map<NodeId,std::set<NodeId>> root_cache;
-    Graph(const Program& graph):p(graph),demand(p.signals.size()){
+    // A fixed unsigned right shift only selects wires. Saturate the offset at
+    // the data width so even a multiword shift amount selects zero safely.
+    std::optional<int> rightShiftOffset(const Operation& d) const {
+        if (!reduction_loads || d.kind != OperationKind::Binary || d.op != OpCode::Shr) return std::nullopt;
+        const auto& amount = d.operands.at(1);
+        const Operand::Constant* value = nullptr;
+        if (amount.kind == OperandKind::Literal) value = &amount.constant;
+        else if (amount.kind == OperandKind::Symbol) {
+            const auto& facts = p.signal(amount.node).value;
+            if (facts.valid && facts.constant) value = &facts.value;
+        }
+        if (!value) return std::nullopt;
+        const int limit = d.operands.at(0).type.width;
+        if (!value->fitsU64() || value->toU64() >= static_cast<std::uint64_t>(limit)) return limit;
+        return static_cast<int>(value->toU64());
+    }
+    Graph(const Program& graph, bool for_reduction_loads=false)
+        :p(graph),reduction_loads(for_reduction_loads),demand(p.signals.size()){
         std::deque<NodeId> queue;
         auto feed=[&](NodeId n,int lo,int hi){bool changed=false;for(int b=std::max(0,lo);b<std::min(hi,p.signal(n).type.width);++b)changed|=demand[n].insert(b).second;if(changed)queue.push_back(n);};
         for(const auto& port:p.ports)if(port.direction==PortDirection::Output)for(auto n:port.element_nodes)feed(n,0,port.type.width);
@@ -53,8 +71,22 @@ struct Graph {
             need(!s.type.isArray()&&s.type.width>0&&s.type.width<=4096,"workload needs unsigned scalar widths 1..4096");
             if((s.value.valid&&s.value.constant)||d.kind==OperationKind::PortRead)continue;
             if(d.kind==OperationKind::Concat){int base=0;for(auto a=d.operands.rbegin();a!=d.operands.rend();++a){if(a->kind==OperandKind::Symbol)for(int b:demand[i])feed(a->node,b-base,b-base+1);base+=a->type.width;}continue;}
+            const auto shift = rightShiftOffset(d);
             for(std::size_t k=0;k<d.operands.size();++k){const auto& a=d.operands[k];need(!a.signed_view&&!a.constant.signed_view&&!a.type.isArray(),"unsigned scalar workload operands required");if(a.kind!=OperandKind::Symbol)continue;
-                if(d.kind==OperationKind::Slice||d.kind==OperationKind::BitSelect){int lo=d.kind==OperationKind::Slice?d.lo:d.bit;for(int b:demand[i])feed(a.node,lo+b,lo+b+1);}
+                if (shift) {
+                    if (k == 0) for (int b : demand[i]) feed(a.node, b + *shift, b + *shift + 1);
+                }
+                else if(d.kind==OperationKind::Slice||d.kind==OperationKind::BitSelect){int lo=d.kind==OperationKind::Slice?d.lo:d.bit;for(int b:demand[i])feed(a.node,lo+b,lo+b+1);}
+                else if (reduction_loads && ((d.kind == OperationKind::Binary && (d.op == OpCode::BitAnd ||
+                          d.op == OpCode::BitOr || d.op == OpCode::BitXor)) ||
+                         (d.kind == OperationKind::Unary && d.op == OpCode::BitNot))) {
+                    const auto inputs = operand(a);
+                    const auto& outputs = origins(i);
+                    for (int b : demand[i]) {
+                        if (b < int(inputs.size()) && inputs[b].source != kInvalidNodeId &&
+                            (outputs[b].source == i || outputs[b] == inputs[b])) feed(a.node, b, b+1);
+                    }
+                }
                 else if(wire(d)||(d.kind==OperationKind::Unary&&d.op==OpCode::BitNot)||(d.kind==OperationKind::Ite&&k!=0)){for(int b:demand[i])feed(a.node,b,b+1);}
                 else if((d.kind==OperationKind::AddCarry&&k==2)||(d.kind==OperationKind::Ite&&k==0))feed(a.node,0,1);
                 else if(op(d)=="add"||op(d)=="adc"||op(d)=="sub"||op(d)=="mul")feed(a.node,0,*demand[i].rbegin()+1);
@@ -70,6 +102,11 @@ struct Graph {
         if(cache.count(i))return cache.at(i);need(resolving.insert(i).second,"cyclic workload graph");
         const auto& s=p.signal(i);const auto& d=*s.driver;Bits out;
         if(d.kind==OperationKind::Concat){for(auto a=d.operands.rbegin();a!=d.operands.rend();++a){auto b=operand(*a);out.insert(out.end(),b.begin(),b.end());}}
+        else if (auto shift = rightShiftOffset(d)) {
+            out = operand(d.operands.at(0));
+            out.erase(out.begin(), out.begin() + *shift);
+            out.resize(s.type.width);
+        }
         else if(wire(d)){out=operand(d.operands.at(0));int lo=d.kind==OperationKind::Slice?d.lo:d.kind==OperationKind::BitSelect?d.bit:0;
             need(lo>=0&&lo<=int(out.size()),"workload wire slice");out.erase(out.begin(),out.begin()+lo);out.resize(s.type.width);}
         else if(d.kind==OperationKind::Binary&&(d.op==OpCode::BitAnd||d.op==OpCode::BitOr||d.op==OpCode::BitXor)){
@@ -87,6 +124,29 @@ struct Graph {
         resolving.erase(i);return cache.emplace(i,std::move(out)).first->second;
     }
     bool alias(NodeId n){const auto& b=origins(n);return std::none_of(b.begin(),b.end(),[&](auto b){return b.source==n;});}
+    Bits loadOperand(NodeId sink, std::size_t pin) {
+        const auto& d = *p.signal(sink).driver;
+        auto bits = operand(d.operands[pin]);
+        const bool bitwise = d.kind == OperationKind::Binary &&
+            (d.op == OpCode::BitAnd || d.op == OpCode::BitOr || d.op == OpCode::BitXor);
+        if (bitwise || (d.kind == OperationKind::Ite && pin != 0) ||
+            (d.kind == OperationKind::Unary && d.op == OpCode::BitNot)) {
+            const auto& output = origins(sink);
+            for (std::size_t b = 0; b < bits.size(); ++b) {
+                if (!demand[sink].count(b) || b >= output.size() || output[b].source != sink)
+                    bits[b] = Atom{};
+            }
+        }
+        const auto name = op(d);
+        if (name == "add" || name == "adc" || name == "sub" || name == "mul") {
+            const auto& output = origins(sink);
+            int limit = 0;
+            for (int b : demand[sink]) if (output[b].source == sink) limit = b + 1;
+            if (name == "adc" && pin == 2) limit = std::min(limit, 1);
+            std::fill(bits.begin() + std::min<std::size_t>(bits.size(), limit), bits.end(), Atom{});
+        }
+        return bits;
+    }
     const std::set<NodeId>& roots(NodeId n){
         if(root_cache.count(n))return root_cache.at(n);std::set<NodeId> out;const auto& s=p.signal(n);
         if(!(s.value.valid&&s.value.constant)){if(s.driver->kind==OperationKind::PortRead)out.insert(n);
@@ -209,6 +269,22 @@ WorkloadPlan workloadPlan(const pipeline::Program& actual,double target,const st
         region.additions.assign(members.begin(),members.end());region.members=region.additions;
         for(auto n:members)plan.reduction_owners.emplace(n,root);plan.reductions.push_back(std::move(region));
     }
+    // Resolve physical load endpoints after ownership and RTL terms are fixed.
+    // Refined load demand must never resize ordinary operators or saved RTL.
+    std::optional<Graph> load_graph;
+    std::map<NodeId,std::set<NodeId>> load_users;
+    if (!plan.reductions.empty()) {
+        auto& loads = load_graph.emplace(p, true);
+        std::set<NodeId> roots;
+        for (const auto& region : plan.reductions) roots.insert(region.root);
+        for (const auto& s : p.signals) {
+            if (loads.demand[s.id].empty() || (s.value.valid && s.value.constant) ||
+                s.driver->kind == OperationKind::PortRead || loads.alias(s.id)) continue;
+            for (std::size_t pin = 0; pin < s.driver->operands.size(); ++pin)
+                for (auto b : loads.loadOperand(s.id, pin))
+                    if (b.source != s.id && roots.count(b.source)) load_users[b.source].insert(s.id);
+        }
+    }
     for(const auto& region:plan.reductions){A terms;bool registered=true;std::set<NodeId> sinks,sources;
         for(const auto& term:region.terms){A bits;for(auto b:term){bits.push_back(A{b.source,b.bit,b.column});
                 sources.insert(b.source);
@@ -216,8 +292,8 @@ WorkloadPlan workloadPlan(const pipeline::Program& actual,double target,const st
         int shared=0;for(auto a=sources.begin();a!=sources.end();++a)for(auto b=std::next(a);b!=sources.end();++b){
             const auto& ar=g.roots(*a);const auto& br=g.roots(*b);std::vector<NodeId> common;
             std::set_intersection(ar.begin(),ar.end(),br.begin(),br.end(),std::back_inserter(common));shared+=!common.empty();}
-        for(auto n:users[region.root])if(stages[n]==region.stage)sinks.insert(plan.reduction_owners.count(n)?plan.reduction_owners.at(n):n);
-        int captures=0;for(const auto& slot:state.slots)if(!slot.valid&&slot.variable_bits&&slot.stage==region.stage+1){auto mapping=bitMap(g.origins(slot.origin),region.root,slot.declared_width,&g.demand[slot.origin]);captures+=mapped(mapping);}
+        for(auto n:load_users[region.root])if(stages[n]==region.stage)sinks.insert(plan.reduction_owners.count(n)?plan.reduction_owners.at(n):n);
+        int captures=0;for(const auto& slot:state.slots)if(!slot.valid&&slot.variable_bits&&slot.stage==region.stage+1){auto mapping=bitMap(load_graph->origins(slot.origin),region.root,slot.declared_width,&load_graph->demand[slot.origin]);captures+=mapped(mapping);}
         plan.reduction_queries.emplace(region.root,O{{"output_bits",region.width},{"terms",std::move(terms)},{"target_ps",target},
             {"launch_type",registered?"register":"combinational"},{"capture_banks",captures},{"consumer_count",sinks.size()},
             {"shared_input_root_pairs",shared}});
