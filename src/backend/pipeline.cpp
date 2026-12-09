@@ -97,6 +97,7 @@ struct Graph {
     std::vector<NodeId> order;
     std::vector<std::vector<NodeId>> users;
     std::vector<bool> live, input, output, constant;
+    std::vector<int> fixed_stage;
     std::vector<double> costs;
     std::vector<std::uint64_t> areas;
     std::vector<double> physical_areas;
@@ -108,7 +109,7 @@ struct Graph {
     Graph(const beir::Program& program, const Options& options)
         : p(program), state_options(options), last(options.register_stages), users(p.signals.size()),
           live(p.signals.size()), input(live.size()), output(live.size()),
-          constant(live.size()), costs(live.size()), areas(live.size()),physical_areas(live.size()),stage_deferred(live.size()) {
+          constant(live.size()), fixed_stage(live.size(), -1), costs(live.size()), areas(live.size()),physical_areas(live.size()),stage_deferred(live.size()) {
         fixed_cost=options.arithmetic_request.has_value();
         model_cost=options.arithmetic_request&&options.arithmetic_request->cost_mode=="backend-model";
         if(options.arithmetic_request)provider=arithmetic::makeCostProvider(p,*options.arithmetic_request);
@@ -132,14 +133,27 @@ struct Graph {
                 throw std::runtime_error("pipeline: unknown valid port");
         }
         std::vector<NodeId> pending;
+        auto unmatched_ports = options.fixed_port_stages;
         for (const auto& port : p.ports) {
+            const auto configured = unmatched_ports.find(port.name);
+            const int stage = configured == unmatched_ports.end()
+                ? (port.direction == PortDirection::Input ? 0 : last) : configured->second;
+            if (stage < 0 || stage > last) throw std::runtime_error("pipeline: invalid stage for port " + port.name);
+            if (configured != unmatched_ports.end()) unmatched_ports.erase(configured);
             for (auto id : port.element_nodes) {
                 p.signal(id);
                 if (port.direction == PortDirection::Input) input[id] = true;
                 if (port.direction == PortDirection::Output) output[id] = true;
+                if (fixed_stage[id] >= 0 && fixed_stage[id] != stage)
+                    throw std::runtime_error("pipeline: conflicting stages for port " + port.name);
+                if ((id == valid_input && stage != 0) || (id == valid_output && stage != last))
+                    throw std::runtime_error("pipeline: cannot constrain the pipeline valid chain port " + port.name);
+                fixed_stage[id] = stage;
                 pending.push_back(id);
             }
         }
+        if (!unmatched_ports.empty())
+            throw std::runtime_error("pipeline: unknown fixed-stage port " + unmatched_ports.begin()->first);
         for (const auto& r : p.arithmetic_regions) {
             pending.insert(pending.end(), r.outputs.begin(), r.outputs.end());
             for (const auto& v : r.inputs) if (v.kind == OperandKind::Symbol) pending.push_back(v.node);
@@ -244,13 +258,27 @@ struct Graph {
         std::vector<std::uint64_t> stage_bits(last+1,0);
         std::vector<std::vector<NodeId>> stage_members(last+1);
         for(auto u:unit_order) {
-            int start=0; bool fixed=false;
+            int start=0;
+            int fixed=-1;
             for(auto id:units[u]) {
-                if(output[id]) fixed=true;
+                if (fixed_stage[id] >= 0) {
+                    if (fixed >= 0 && fixed != fixed_stage[id]) {
+                        if (diagnostic) *diagnostic = "conflicting fixed stages for group=" + unit_labels[u];
+                        return false;
+                    }
+                    fixed = fixed_stage[id];
+                }
                 if(p.signal(id).driver) for(const auto& v:p.signal(id).driver->operands)
                     if(v.kind==OperandKind::Symbol && unit_of[v.node]!=u && !constant[v.node]) start=std::max(start,stage[v.node]);
             }
-            if(fixed) start=last;
+            if (fixed >= 0) {
+                if (start > fixed) {
+                    if (diagnostic) *diagnostic = "backwards stage dependency for group=" + unit_labels[u] +
+                        " earliest=" + std::to_string(start) + " fixed=" + std::to_string(fixed);
+                    return false;
+                }
+                start = fixed;
+            }
             bool placed=false;
             double peak=0;
             for(int at=start;at<=last && at<=start+1;++at) {
@@ -258,7 +286,7 @@ struct Graph {
                 double trial_peak=0;std::size_t operations=0;std::uint64_t value_bits=0;
                 for(auto id:units[u]) {
                     stage[id]=at;arrival[id]=0;
-                    if(input[id]) { if(at) fits=false; continue; }
+                    if(input[id]) continue;
                     if(constant[id]) continue;
                     double a=0;
                     for(const auto& v:p.signal(id).driver->operands)
@@ -278,7 +306,7 @@ struct Graph {
                 }
                 if(corrected>limit)fits=false;
                 if(fits) {stage_peak[at]=std::max(stage_peak[at],trial_peak);stage_operations[at]+=operations;stage_bits[at]+=value_bits;stage_members[at]=std::move(members);placed=true;break;}
-                if(fixed) break;
+                if(fixed >= 0) break;
             }
             if(!placed) {
                 if(diagnostic) *diagnostic="group="+unit_labels[u]+" legal_stages="+std::to_string(start)+".."+
@@ -315,7 +343,7 @@ struct Graph {
         auto actual_areas=physical_areas;
         if(model_cost&&provider->requiresStageContext()) {
             for(auto id:order) {
-                if(stage[id]<0||stage[id]>last||(input[id]&&stage[id]!=0)||(output[id]&&stage[id]!=last)) {
+                if(stage[id]<0||stage[id]>last||(fixed_stage[id]>=0&&stage[id]!=fixed_stage[id])) {
                     r.final_delay=std::numeric_limits<double>::infinity();return r;
                 }
                 for(const auto& operand:p.signal(id).driver->operands)if(operand.kind==OperandKind::Symbol&&stage[operand.node]>stage[id]) {
@@ -337,8 +365,7 @@ struct Graph {
             r.final_delay = std::numeric_limits<double>::infinity(); return r;
         }
         for (auto id : order) {
-            if (stage[id] < 0 || stage[id] > last || (input[id] && stage[id] != 0) ||
-                (output[id] && stage[id] != last)) {
+            if (stage[id] < 0 || stage[id] > last || (fixed_stage[id] >= 0 && stage[id] != fixed_stage[id])) {
                 r.final_delay = std::numeric_limits<double>::infinity(); return r;
             }
             const auto& s = p.signal(id);
@@ -405,7 +432,16 @@ std::vector<SchedulingUnit> diagnosticSchedulingUnits(const beir::Program& p,con
     std::vector<SchedulingUnit> result;
     for(auto u:graph.unit_order) {
         SchedulingUnit unit;unit.label=graph.unit_labels[u];unit.members=graph.units[u];unit.constant=true;
-        for(auto id:unit.members){unit.fixed|=graph.input[id]||graph.output[id];unit.constant&=graph.constant[id];}
+        for (auto id : unit.members) {
+            const auto fixed = graph.fixed_stage[id];
+            if (fixed >= 0) {
+                if (unit.fixed && unit.fixed_stage != fixed)
+                    throw std::runtime_error("pipeline: conflicting fixed stages for group " + unit.label);
+                unit.fixed = true;
+                unit.fixed_stage = fixed;
+            }
+            unit.constant &= graph.constant[id];
+        }
         result.push_back(std::move(unit));
     }return result;
 }
@@ -488,7 +524,8 @@ static Program buildImpl(const beir::Program& program, const Options& options,
     result.options = options;
     result.combinational = normalized;
     result.rtl_program = normalized;
-    if (!options.register_stages && !options.reset_enabled && options.input_valid_name.empty() && !selected_stages) {
+    if (!options.register_stages && !options.reset_enabled && options.input_valid_name.empty() &&
+        options.fixed_port_stages.empty() && !selected_stages) {
         if(!normalized.arithmetic_regions.empty()) beir::regions::validate(normalized);
         if(options.arithmetic_request) {
             Graph graph(normalized,options);

@@ -22,16 +22,29 @@ BoundedSchedules boundedSchedules(const Program& p,const pipeline::Options& opti
         throw std::runtime_error("bounded schedules need explicit fixed structural context");
     const auto units=pipeline::diagnosticSchedulingUnits(p,options);
     std::vector<std::size_t> owners(p.signals.size(),std::numeric_limits<std::size_t>::max());
-    std::vector<bool> outputs(p.signals.size());
-    for(const auto& port:p.ports)if(port.direction==PortDirection::Output)for(auto n:port.element_nodes)outputs[n]=true;
     for(std::size_t i=0;i<units.size();++i)for(auto n:units[i].members)owners[n]=i;
+    std::vector<int> latest(units.size(), options.register_stages);
+    if (!options.fixed_port_stages.empty()) {
+        for (std::size_t i = units.size(); i-- > 0;) {
+            const auto& unit = units[i];
+            if (unit.fixed) latest[i] = std::min(latest[i], unit.fixed_stage);
+            for (const auto node : unit.members) {
+                for (const auto& operand : p.signal(node).driver->operands) {
+                    if (operand.kind != OperandKind::Symbol) continue;
+                    const auto producer = owners[operand.node];
+                    if (producer < i && !units[producer].constant)
+                        latest[producer] = std::min(latest[producer], latest[i]);
+                }
+            }
+        }
+    }
     std::vector<Partial> frontier{{std::vector<int>(p.signals.size()),std::vector<int>(options.register_stages+1)}};
     BoundedSchedules out;
     for(std::size_t i=0;i<units.size();++i){
         const auto& unit=units[i];std::vector<Partial> next;
         for(const auto& prior:frontier){
-            int lower=0;bool output=false,pure=true;
-            for(auto n:unit.members){output|=outputs[n];pure&=wiring(*p.signal(n).driver);
+            int lower=0;bool pure=true;
+            for(auto n:unit.members){pure&=wiring(*p.signal(n).driver);
                 for(const auto& a:p.signal(n).driver->operands)if(a.kind==OperandKind::Symbol&&owners[a.node]!=i){
                     // Use the scheduler's structural constant classification.
                     // A value proved constant can still have live dependency
@@ -41,8 +54,9 @@ BoundedSchedules boundedSchedules(const Program& p,const pipeline::Options& opti
                     lower=std::max(lower,prior.stages[a.node]);
                 }
             }
-            int first=lower,last=options.register_stages;
-            if(unit.fixed)first=last=output?last:0;
+            int first=lower,last=latest[i];
+            if (unit.fixed && unit.fixed_stage > last) continue;
+            if(unit.fixed)first=last=unit.fixed_stage;
             else if(unit.constant)first=last=0;
             else if(pure)last=first;
             for(int at=first;at<=last;++at){

@@ -68,7 +68,8 @@ StateCostQuery stateCostQuery(const Program& original,const pipeline::Options& o
     q.projection_options=options;q.placement=placement;
     q.graph_sha256=rtlzz::arithmeticHash(emitText(p));
     NodeId iv=kInvalidNodeId,ov=kInvalidNodeId;
-    std::set<NodeId> input,output,live;std::vector<NodeId> pending;
+    std::set<NodeId> input,live;std::vector<NodeId> pending;
+    std::map<NodeId, int> fixed_stages;
     for(const auto& port:p.ports) {
         if(port.name==options.input_valid_name||port.name==options.output_valid_name) {
             bool is_input=port.name==options.input_valid_name;
@@ -76,9 +77,14 @@ StateCostQuery stateCostQuery(const Program& original,const pipeline::Options& o
                 fail("native state valid ports do not match the pipeline protocol");
             (is_input?iv:ov)=port.element_nodes.front();
         }
+        const auto fixed = options.fixed_port_stages.find(port.name);
         for(auto id:port.element_nodes) {
-            (port.direction==PortDirection::Input?input:output).insert(id);pending.push_back(id);
-            if(port.direction==PortDirection::Input)add(q.input_variable_bits,popcount(mask(p.signal(id))));
+            if (port.direction == PortDirection::Input) input.insert(id);
+            pending.push_back(id);
+            fixed_stages[id] = fixed == options.fixed_port_stages.end()
+                ? (port.direction == PortDirection::Input ? 0 : options.register_stages) : fixed->second;
+            if (port.direction == PortDirection::Input && fixed == options.fixed_port_stages.end())
+                add(q.input_variable_bits, popcount(mask(p.signal(id))));
         }
     }
     if(iv==kInvalidNodeId||ov==kInvalidNodeId||iv==ov)fail("native state query lacks distinct valid input/output");
@@ -105,7 +111,8 @@ StateCostQuery stateCostQuery(const Program& original,const pipeline::Options& o
         s.enable_stage=valid?-1:stage-1;q.slots.push_back(std::move(s));origins.insert(id);
     };
     for(auto id:live) {
-        if(placement[id]<0||placement[id]>options.register_stages||(input.count(id)&&placement[id]!=0)||(output.count(id)&&placement[id]!=options.register_stages))
+        const auto fixed = fixed_stages.find(id);
+        if(placement[id]<0||placement[id]>options.register_stages||(fixed!=fixed_stages.end()&&placement[id]!=fixed->second))
             fail("native state query has invalid placement");
         for(auto user:users[id])if(placement[user]<placement[id])fail("native state placement reverses a dependency");
         if(id==iv||id==ov||is_constant(id))continue;
@@ -114,7 +121,7 @@ StateCostQuery stateCostQuery(const Program& original,const pipeline::Options& o
     }
     for(int stage=1;stage<=options.register_stages;++stage)slot(iv,stage,true,false,"valid");
     if(external_outputs)for(const auto& port:p.ports)if(port.direction==PortDirection::Output)
-        for(auto id:port.element_nodes)slot(id==ov?iv:id,options.register_stages+1,id==ov,true,port.name);
+        for(auto id:port.element_nodes)slot(id==ov?iv:id,fixed_stages.at(id)+1,id==ov,true,port.name);
     pipeline::Program reset_view;reset_view.combinational=p;reset_view.rtl_program=p;reset_view.options=options;
     for(auto id:origins)reset_view.registers.push_back({id,id,0});
     pipeline::initializeResetValues(reset_view);

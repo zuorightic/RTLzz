@@ -82,7 +82,10 @@ O emitNative(const pipeline::Program& p,const std::filesystem::path& out,double 
         require(name!="clk"&&name!="rstn"&&name!="iv_data"&&name!="iv_wen"&&name!="liv"&&name!="cov"&&name!="ov","reserved shell port");
         auto range="["+std::to_string(port.type.width-1)+":0] ";bool input=port.direction==PortDirection::Input;
         std::vector<std::uint64_t> words;
-        if(input){auto found=opts.input_reset_values.find(port.name);if(found!=opts.input_reset_values.end())words=found->second;
+        if (opts.fixed_port_stages.count(port.name)) {
+            ports.push_back(std::string(input ? "input wire " : "output wire ") + range + name);
+            bindings.push_back("." + name + "(" + name + ")");
+        } else if(input){auto found=opts.input_reset_values.find(port.name);if(found!=opts.input_reset_values.end())words=found->second;
             ports.push_back("input wire "+range+name+"_data");ports.push_back("input wire "+name+"_wen");
             declarations+="reg "+range+"l_"+name+";\n";bindings.push_back("."+name+"(l_"+name+")");
             reset+="l_"+name+"<="+std::to_string(port.type.width)+"'h"+hex(words)+";";
@@ -120,6 +123,14 @@ int main(int argc,char** argv){try{
     config.clang_args={"-std=c++20","-I"+(repo/"vullib").string()};config.use_circt=false;
     pipeline::Options options;options.register_stages=L-1;options.reset_enabled=true;
     options.input_valid_name=text(source,"iv");options.output_valid_name=text(source,"ov");
+    if (const auto* stages = source.getObject("fixed_port_stages")) {
+        for (const auto& entry : *stages) {
+            const auto stage = entry.second.getAsInteger();
+            require(stage && *stage >= 0 && *stage < L, "invalid fixed transaction stage");
+            options.fixed_port_stages.emplace(entry.first.str(), static_cast<int>(*stage));
+        }
+        options.reset_data_to_zero = !options.fixed_port_stages.empty();
+    }
     for(const auto& entry:*source.getObject("reset"))for(const auto& word:*entry.second.getAsArray())
         options.input_reset_values[entry.first.str()].push_back(std::stoull(word.getAsString()->str(),nullptr,16));
     rtlzz::ArithmeticRequest fixed;fixed.version="arithmetic-request-v2";fixed.operator_boundary_policy="unsigned-op-hierarchy-v1";
@@ -149,8 +160,10 @@ int main(int argc,char** argv){try{
     A units;
     for(const auto& unit:pipeline::diagnosticSchedulingUnits(split.graph,options)){
         A members;for(auto n:unit.members)members.push_back(n);
-        units.push_back(O{{"label",unit.label},{"members",std::move(members)},
-            {"fixed",unit.fixed},{"constant",unit.constant}});
+        O row{{"label",unit.label},{"members",std::move(members)},
+            {"fixed",unit.fixed},{"constant",unit.constant}};
+        if (!options.fixed_port_stages.empty() && unit.fixed) row["fixed_stage"] = unit.fixed_stage;
+        units.push_back(std::move(row));
     }
     write(out/"scheduling-units.json",json(O{{"version","workload-scheduling-units-v1"},
         {"graph_export_sha256",rtlzz::arithmeticHash(exported_graph)},{"units",std::move(units)}}));

@@ -239,6 +239,17 @@ public:
 
 void initializeResetValues(Program& program) {
     if (!program.options.reset_enabled) return;
+    if (program.options.reset_data_to_zero) {
+        auto zero = [](const ValueType& type) {
+            return std::vector<std::uint64_t>(elements(type) * ((type.width + 63u) / 64u));
+        };
+        for (auto& reg : program.registers) reg.reset_values = zero(program.rtl_program.signal(reg.node).type);
+        for (const auto& port : program.rtl_program.ports) {
+            if (port.direction == PortDirection::Output)
+                program.report.output_reset_values[port.name] = zero(port.type);
+        }
+        return;
+    }
     // Evaluate the materialized DAG without changing it or running BEOPT across
     // registers. Register D assignments are transparent only in this evaluator.
     Evaluator evaluator(program.rtl_program, program.options);

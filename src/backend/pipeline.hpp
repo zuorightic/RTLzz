@@ -23,6 +23,8 @@ struct Options {
     std::string reset_name = "rstn";
     bool reset_active_low = true;
     std::map<std::string, std::vector<std::uint64_t>> input_reset_values;
+    std::map<std::string, int> fixed_port_stages;
+    bool reset_data_to_zero = false;
 };
 
 using Report = rtlzz::PipelineReport;
@@ -53,7 +55,12 @@ struct Program {
     std::vector<Move> moves;
 };
 
-struct SchedulingUnit { std::string label; std::vector<beir::NodeId> members; bool fixed=false,constant=false; };
+struct SchedulingUnit {
+    std::string label;
+    std::vector<beir::NodeId> members;
+    bool fixed = false, constant = false;
+    int fixed_stage = -1;
+};
 // Static diagnostic access to the same indivisible units used by build().
 // Requires fixed/abstract costs; it never supplies substitute D prices.
 std::vector<SchedulingUnit> diagnosticSchedulingUnits(const beir::Program&,const Options&);
