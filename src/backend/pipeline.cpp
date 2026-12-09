@@ -598,10 +598,12 @@ static Program buildImpl(const beir::Program& program, const Options& options,
     }
     if (!std::isfinite(upper)) throw std::runtime_error("pipeline: delay sum overflow");
     std::vector<int> baseline;
-    if (!g.schedule(upper, baseline)) {
+    std::string failure;
+    if (!g.schedule(upper, baseline, &failure)) {
         if(g.model_cost&&g.uncovered_stage_attempt)throw rtlzz::ArithmeticError({"cost","cost_uncovered","declared earliest-placement search encountered uncovered stage graph/size and found no fully covered schedule; not predicted infeasibility",{},{}});
         if(g.model_cost)throw rtlzz::ArithmeticError({"scheduling","schedule_no_placement_found","grouped earliest placement did not find a model-budget-feasible schedule; not a global impossibility proof",{},{}});
-        throw std::runtime_error("pipeline: no feasible schedule for declared groups at N="+std::to_string(g.last));
+        throw std::runtime_error("pipeline: no feasible schedule for declared groups at N=" +
+                                 std::to_string(g.last) + ": " + failure);
     }
     // Monotonic earliest-stage feasibility; keep the feasible upper endpoint.
     for (int i = 0; i < 64 && lower < upper; ++i) {
